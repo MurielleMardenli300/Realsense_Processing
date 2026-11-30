@@ -151,6 +151,7 @@ int process_file(
     const std::filesystem::path& video_path,
     const std::string&           results_path,
     bool                         same_roi,
+    int                    fps,
     std::optional<ROI>&          shared_roi)
 {
     std::cout << "\n──────────────────────────────────────────\n";
@@ -182,8 +183,8 @@ int process_file(
     rs2::pipeline pipe(ctx);
     rs2::config   cfg;
     cfg.enable_device_from_file(video_path.string(), false);
-    cfg.enable_stream(RS2_STREAM_DEPTH, 640, 480, RS2_FORMAT_Z16,  15);
-    cfg.enable_stream(RS2_STREAM_COLOR, 640, 480, RS2_FORMAT_RGB8, 15);
+    cfg.enable_stream(RS2_STREAM_DEPTH, 640, 480, RS2_FORMAT_Z16,  fps);
+    cfg.enable_stream(RS2_STREAM_COLOR, 640, 480, RS2_FORMAT_RGB8, fps);
 
     auto profile  = pipe.start(cfg);
     auto playback = profile.get_device().as<rs2::playback>();
@@ -331,10 +332,14 @@ int main(int argc, char* argv[]) try
 
     std::string dir;
     bool same_roi = false;
+    int fps = 15;
+
     desc.add_options()
         ("help,h", "show help message")
         ("dir,d", po::value<std::string>(&dir)->required(),
          "sub-directory inside data/ containing the .db3 files to process")
+        ("fps,f", po::value<int>(&fps)->default_value(15),
+         "fps of video")
         ("same-roi", po::bool_switch(&same_roi),
          "select the ROI once (on the first file) and reuse it for every subsequent file");
 
@@ -374,7 +379,7 @@ int main(int argc, char* argv[]) try
         std::string results_path =
             (std::filesystem::path("results") / dir / experiment_name).string();
 
-        int n = process_file(video_path, results_path, same_roi, shared_roi);
+        int n = process_file(video_path, results_path, same_roi, fps, shared_roi);
         if (n >= 0) { total_clouds += n; files_done++; }
     }
 

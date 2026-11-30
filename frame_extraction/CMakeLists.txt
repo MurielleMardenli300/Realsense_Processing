@@ -28,6 +28,13 @@ add_executable(trigger_ttl trigger_ttl.cpp)
     realsense2
 )
 
+# add_executable(extract_distance extract_distance.cpp)
+#     target_link_libraries(extract_distance
+#     realsense2
+#     Boost::program_options
+#     ${OpenCV_LIBS}
+# )
+
 add_executable(live_extract live_frame_extraction.cpp)
     target_link_libraries(live_extract
     realsense2

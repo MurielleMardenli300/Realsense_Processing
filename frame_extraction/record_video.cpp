@@ -1,7 +1,17 @@
 // my_recorder.cpp
 //
 // Records a RealSense D400 stream to data/<dir>/<name>.db3.
-
+//
+//  * Camera settings are loaded from a RealSense-Viewer JSON file, and the
+//    program REFUSES TO START if that file contradicts what the program is
+//    about to request (resolution / fps / depth format / exposure vs. frame
+//    period / wrong camera model) or if the device can't deliver the stream.
+//  * Recording starts immediately. When the TTL trigger arrives, the program
+//    does NOT start/stop anything: it just notes which frame it was on and
+//    writes that to <name>.trigger.json (+ one row in data/<dir>/triggers.csv).
+//    Frames recorded before the trigger are the camera warm-up.
+//
+// Build:  g++ -std=c++20 my_recorder.cpp -o my_recorder -lrealsense2 -lboost_program_options -pthread
 
 #include <librealsense2/rs.hpp>
 #include <librealsense2/rs_advanced_mode.hpp>
@@ -26,6 +36,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -132,7 +143,10 @@ static void write_file_atomic(const fs::path& path, const std::string& content)
     fs::rename(tmp, path);
 }
 
-// Runs fn() in a helper thread
+// Runs fn() in a helper thread. If it has not finished after `timeout`, prints `hint`
+// and terminates the process: some SDK calls (e.g. load_json) block inside the camera's
+// firmware command channel and can never be interrupted from the outside.
+// Exceptions thrown by fn() are rethrown here.
 template <class F>
 static void run_with_timeout(const std::string& what, std::chrono::seconds timeout,
                              const std::string& hint, F&& fn)
@@ -147,7 +161,9 @@ static void run_with_timeout(const std::string& what, std::chrono::seconds timeo
     fut.get();
 }
 
-
+// ============================================================================
+// Config file (RealSense Viewer JSON)
+// ============================================================================
 
 struct ConfigFile {
     std::string path;
@@ -177,6 +193,7 @@ static ConfigFile read_config_file(const std::string& path)
     return c;
 }
 
+// '/' as separator so keys containing '.' or spaces are safe
 static std::optional<std::string> cfg_get(const pt::ptree& t, const std::string& path)
 {
     auto v = t.get_optional<std::string>(pt::ptree::path_type(path, '/'));
@@ -184,6 +201,7 @@ static std::optional<std::string> cfg_get(const pt::ptree& t, const std::string&
     return std::nullopt;
 }
 
+// What this program is going to ask the camera for.
 struct StreamRequest {
     int         width  = 640;
     int         height = 480;
@@ -245,8 +263,9 @@ static void validate_config_vs_request(const ConfigFile& cfg, const StreamReques
     }
 }
 
-
+// ============================================================================
 // Device handling
+// ============================================================================
 
 static rs2::device wait_for_device(rs2::context& ctx, const std::string& serial,
                                    bool need_advanced_enabled, std::chrono::seconds timeout)
@@ -291,12 +310,89 @@ static bool device_supports_profile(const rs2::device& dev, rs2_stream stream, r
     return false;
 }
 
+// ---------------------------------------------------------------------------
+// Depth controls applied through the sensor API instead of load_json.
+// On some setups load_json blocks forever as soon as the JSON contains
+// "controls-autoexposure-auto": "False" (while the RealSense Viewer, which switches
+// auto-exposure off through set_option, works fine). So these keys are removed from
+// the text given to load_json and applied here, the same way the Viewer does it.
+// ---------------------------------------------------------------------------
+static const std::vector<std::string> kDirectDepthKeys = {
+    "controls-autoexposure-auto", "controls-autoexposure-manual", "controls-depth-gain",
+    "controls-laserstate", "controls-laserpower"};
+
+// Removes "key": <value> members from a JSON text without touching anything else
+// (types, order and formatting of the remaining members are preserved).
+static std::string strip_json_members(std::string text, const std::vector<std::string>& keys)
+{
+    for (const auto& key : keys) {
+        const std::regex re("\"" + key + "\"\\s*:\\s*(\"[^\"]*\"|[^,}\\s]+)\\s*(,?)");
+        std::smatch m;
+        if (!std::regex_search(text, m, re)) continue;
+        const size_t pos = static_cast<size_t>(m.position(0));
+        const bool had_comma = m[2].length() > 0;
+        text.erase(pos, static_cast<size_t>(m.length(0)));
+        if (!had_comma) {   // it was the last member: remove the comma that preceded it
+            size_t i = pos;
+            while (i > 0 && std::isspace(static_cast<unsigned char>(text[i - 1]))) i--;
+            if (i > 0 && text[i - 1] == ',') text.erase(i - 1, 1);
+        }
+    }
+    return text;
+}
+
+static double to_number(const std::string& key, const std::string& value)
+{
+    try { return std::stod(value); }
+    catch (...) { throw std::runtime_error("config parameters/" + key + " = '" + value + "' is not a number"); }
+}
+
+static void apply_depth_controls_directly(const rs2::device& dev, const pt::ptree& tree)
+{
+    auto stereo = find_sensor(dev, "Stereo Module");
+    if (!stereo) throw std::runtime_error("No 'Stereo Module' sensor found on the camera.");
+
+    auto get = [&](const char* key) { return cfg_get(tree, std::string("parameters/") + key); };
+
+    auto set_opt = [&](rs2_option opt, double value, const std::string& label) {
+        if (!stereo->supports(opt))
+            throw std::runtime_error(label + ": option not supported by this camera");
+        const rs2::option_range r = stereo->get_option_range(opt);
+        if (value < r.min || value > r.max)
+            throw std::runtime_error(label + ": value " + std::to_string(value) + " is outside the range the camera accepts ["
+                                     + std::to_string(r.min) + ", " + std::to_string(r.max) + "]");
+        if (r.step > 1) value = r.min + std::round((value - r.min) / r.step) * r.step;
+        std::cout << "  " << label << " -> " << value << "\n" << std::flush;
+        run_with_timeout("setting '" + label + "'", 15s,
+            "The camera did not answer this sensor option. Unplug and replug it and try again.",
+            [s = *stereo, opt, value]() mutable { s.set_option(opt, static_cast<float>(value)); });
+    };
+
+    std::cout << "Applying depth controls through the sensor API:\n";
+    bool ae_auto = true;   // exposure/gain are only meaningful once auto-exposure is explicitly off
+    if (auto v = get("controls-autoexposure-auto")) {
+        ae_auto = is_true(*v);
+        set_opt(RS2_OPTION_ENABLE_AUTO_EXPOSURE, ae_auto ? 1 : 0, "depth auto-exposure (1=on)");
+    }
+    if (!ae_auto) {
+        if (auto v = get("controls-autoexposure-manual"))
+            set_opt(RS2_OPTION_EXPOSURE, to_number("controls-autoexposure-manual", *v), "depth exposure (us)");
+        if (auto v = get("controls-depth-gain"))
+            set_opt(RS2_OPTION_GAIN, to_number("controls-depth-gain", *v), "depth gain");
+    }
+    if (auto v = get("controls-laserstate"))
+        set_opt(RS2_OPTION_EMITTER_ENABLED, is_true(*v) ? 1 : 0, "emitter (1=on)");
+    if (auto v = get("controls-laserpower"))
+        set_opt(RS2_OPTION_LASER_POWER, to_number("controls-laserpower", *v), "laser power");
+}
+
 // Opens the first device. If a config file was given: makes sure it matches the camera,
 // enables advanced mode (waiting for the reset properly) and loads the JSON.
 // Without a config nothing is changed on the camera. Must run BEFORE the pipeline starts.
 static rs2::device open_and_configure_device(rs2::context& ctx, const ConfigFile* cfg,
                                              std::vector<std::string>& warnings,
-                                             bool load_json, std::chrono::seconds load_timeout)
+                                             bool load_json, std::chrono::seconds load_timeout,
+                                             bool direct_depth_controls)
 {
     auto list = ctx.query_devices();
     if (list.size() == 0)
@@ -354,6 +450,18 @@ static rs2::device open_and_configure_device(rs2::context& ctx, const ConfigFile
 
     auto adv = dev.as<rs400::advanced_mode>();
     std::cout << "Loading camera settings from " << cfg->path << " (hash " << cfg->hash << ")...\n";
+    std::string json_text = cfg->text;
+    if (direct_depth_controls) {
+        json_text = strip_json_members(json_text, kDirectDepthKeys);
+        try {   // the edited text must still be valid JSON, otherwise do not touch the camera
+            std::istringstream is(json_text);
+            pt::ptree check;
+            pt::read_json(is, check);
+        } catch (const pt::json_parser_error& e) {
+            throw std::runtime_error(std::string("internal error: removing the depth controls broke the JSON: ") + e.what());
+        }
+    }
+
     const auto t0 = std::chrono::steady_clock::now();
     try {
         run_with_timeout("load_json", load_timeout,
@@ -361,13 +469,15 @@ static rs2::device open_and_configure_device(rs2::context& ctx, const ConfigFile
             "(RealSense Viewer, or an earlier hung my_recorder: check `pgrep -a my_recorder`), a USB 2.x link\n"
             "or bad cable/port, or a JSON this firmware chokes on. Unplug and replug the camera, then check\n"
             "that the same JSON loads in the RealSense Viewer. Use --no-load-json to test the rest of the setup.",
-            [adv, text = cfg->text]() mutable { adv.load_json(text); });
+            [adv, text = json_text]() mutable { adv.load_json(text); });
     } catch (const rs2::error& e) {
         throw std::runtime_error(std::string("load_json failed in ") + e.get_failed_function() + ": " + e.what());
     }
     std::this_thread::sleep_for(300ms);
     std::cout << "Settings loaded in "
               << std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() << " s.\n";
+    if (direct_depth_controls)
+        apply_depth_controls_directly(dev, cfg->tree);
     return dev;
 }
 
@@ -389,7 +499,7 @@ static std::vector<std::string> verify_applied_settings(const rs2::device& dev, 
         {"controls-laserstate",                "emitter",                   "Stereo Module", RS2_OPTION_EMITTER_ENABLED,          SettingCheck::OnOff,  nullptr},
         {"controls-autoexposure-auto",         "depth auto-exposure",       "Stereo Module", RS2_OPTION_ENABLE_AUTO_EXPOSURE,     SettingCheck::Bool,   nullptr},
         {"controls-autoexposure-manual",       "depth exposure (us)",       "Stereo Module", RS2_OPTION_EXPOSURE,                 SettingCheck::Number, "controls-autoexposure-auto"},
-        {"controls-depth-gain",                "depth gain",                "Stereo Module", RS2_OPTION_GAIN,                     SettingCheck::Number, nullptr},
+        {"controls-depth-gain",                "depth gain",                "Stereo Module", RS2_OPTION_GAIN,                     SettingCheck::Number, "controls-autoexposure-auto"},
         {"controls-color-autoexposure-auto",   "color auto-exposure",       "RGB Camera",    RS2_OPTION_ENABLE_AUTO_EXPOSURE,     SettingCheck::Bool,   nullptr},
         {"controls-color-white-balance-auto",  "color auto white balance",  "RGB Camera",    RS2_OPTION_ENABLE_AUTO_WHITE_BALANCE,SettingCheck::Bool,   nullptr},
     };
@@ -422,8 +532,9 @@ static std::vector<std::string> verify_applied_settings(const rs2::device& dev, 
     return mismatches;
 }
 
-
+// ============================================================================
 // TTL trigger
+// ============================================================================
 
 struct FrameInfo {
     int64_t     index = -1;               // 0-based index of the frameset as received by this program
@@ -494,7 +605,7 @@ static int open_trigger_port(const std::string& port, speed_t baud = B9600)
     tty.c_cc[VTIME] = 0;
 
     if (tcsetattr(fd, TCSANOW, &tty) != 0) fail("tcsetattr failed");
-    tcflush(fd, TCIFLUSH);  
+    tcflush(fd, TCIFLUSH);   // discard stale bytes so an old pulse can't count as the trigger
     return fd;
 }
 
@@ -530,8 +641,9 @@ static void ttl_listener(int fd, SharedState& st)
     }
 }
 
-
+// ============================================================================
 // Output files
+// ============================================================================
 
 struct RunSummary {
     std::string video_file;
@@ -625,8 +737,9 @@ static void append_csv_row(const fs::path& csv, const RunSummary& s, const std::
       << (s.completed ? "true" : "false") << ',' << (s.cfg ? s.cfg->hash : std::string()) << '\n';
 }
 
-
+// ============================================================================
 // RAII helpers so the recording is always finalised and the thread/port released
+// ============================================================================
 
 struct PipelineGuard {
     rs2::pipeline& pipe;
@@ -648,6 +761,9 @@ struct ListenerGuard {
     ~ListenerGuard() { st.stop_listener = true; if (t.joinable()) t.join(); }
 };
 
+// ============================================================================
+// main
+// ============================================================================
 
 static int run(int argc, char* argv[])
 {
@@ -655,7 +771,7 @@ static int run(int argc, char* argv[])
     int    fps = 15, length = 300;
     double warmup_s = 2.0, ttl_timeout_s = 0.0;
     int    load_timeout_s = 45;
-    bool   overwrite = false, strict = false, no_load_json = false;
+    bool   overwrite = false, strict = false, no_load_json = false, depth_controls_via_json = false;
 
     po::options_description desc("Allowed options");
     desc.add_options()
@@ -680,6 +796,9 @@ static int run(int argc, char* argv[])
             "camera records 640x480 Z16 + RGB8 at --fps with its current settings")
         ("load-timeout", po::value<int>(&load_timeout_s)->default_value(45),
             "give up if loading the JSON takes longer than this many seconds")
+        ("load-depth-controls-via-json", po::bool_switch(&depth_controls_via_json),
+            "debug: let load_json apply depth auto-exposure/exposure/gain/laser too (known to hang on some setups); "
+            "by default these are applied through the sensor API")
         ("no-load-json", po::bool_switch(&no_load_json),
             "do NOT load the JSON (diagnostics only; settings are still read back and reported)")
         ("strict",   po::bool_switch(&strict),
@@ -728,7 +847,8 @@ static int run(int argc, char* argv[])
     rs2::context ctx;
     std::vector<std::string> dev_warnings;
     rs2::device  dev = open_and_configure_device(ctx, cfg ? &*cfg : nullptr, dev_warnings,
-                                                 !no_load_json, std::chrono::seconds(load_timeout_s));
+                                                 !no_load_json, std::chrono::seconds(load_timeout_s),
+                                                 !depth_controls_via_json);
     for (auto& w : dev_warnings) std::cerr << "WARNING: " << w << '\n';
 
     if (cfg) {
