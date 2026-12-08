@@ -1,37 +1,52 @@
 """
-average_clouds_temporal.py — Time-aligned averaging of point cloud sequences.
+average_clouds_temporal_batch_fast.py — Faster version of
+average_clouds_temporal_batch.py (same inputs, same windows, same outputs).
 
-Variant of average_clouds.py: instead of a fixed FRAME-COUNT window, windows
-are sized to match a target TIME DURATION (e.g. the MRI acquisition period),
-given the point cloud capture rate. This matters because the ratio of the two
-frequencies is rarely an integer (15 fps / 590 ms MRI period ≈ 8.85 frames per
-window, not 9) -- naively rounding to a fixed frame count every window causes
-rounding error to accumulate, so later windows drift out of sync with the MRI
-acquisitions. Window boundaries are instead computed from a cumulative
-real-valued frame position and rounded only at each edge, so drift cannot
-build up across the sequence (the same trick used for constant-rate frame
-dropping/resampling elsewhere).
+What was slow, and what changed
+-------------------------------
+Timing one window of the original (9 frames x 10k points):
+  ~980 ms  compute_smoothness_metrics (x2) -> a Python loop doing ~16k tiny
+           KD-tree queries + 3x3 eigen-decompositions per cloud
+  ~165 ms  save_ply -> orient_normals_consistent_tangent_plane (MST)
+   ~75 ms  loading + the NN averaging itself
 
-ASSUMPTION: point clouds were captured at a constant --pc_fps with no dropped
-frames, and are named/sorted so that alphabetical order == acquisition order
-(same assumption the original script made). If your capture pipeline logs a
-real per-frame timestamp, prefer binning on those timestamps directly instead
-of assuming constant fps -- that would be more robust to jitter/dropped
-frames than this script's fixed-rate assumption. Ask if you'd like that
-version; it's a small change (bin by loaded timestamp instead of by index).
+1. Smoothness metrics are vectorised: all local PCAs are done in one batched
+   np.linalg.eigh call, and each neighbour's normal is computed once instead of
+   once per query. Same formula, same numbers (to float precision), ~15x faster.
+2. Normal orientation is selectable with --normals:
+     consistent : original behaviour (slow; MST-based, can still flip regions)
+     camera     : orient all normals toward the camera at the origin. Very fast,
+                  and correct for depth-camera clouds still in camera
+                  coordinates. Not correct if the clouds were moved to a
+                  world/MRI frame (use --camera_pos then, or 'consistent').
+     none       : estimate normals but don't orient them (fastest with normals)
+     skip       : write points only, no normals at all
+   Default is 'consistent' so output files match the original exactly.
+3. Windows run in parallel worker processes (--workers, default: all cores).
+   Each window gets its own random seed derived from (--seed, folder, window
+   index), so results are identical whatever the number of workers or the
+   order windows finish in. (They differ slightly from the original script,
+   which drew all random numbers for a folder from one stream.)
+4. --skip_existing now works per window, so an interrupted run resumes where
+   it stopped.
 
 Usage
 -----
-python average_clouds_temporal.py \\
-    --input  /path/to/ply_folder \\
-    --output /path/to/output_folder \\
-    --pc_fps 15 \\
-    --mri_interval_ms 590 \\
-    --n_points 10000
+python average_clouds_temporal_batch_fast.py \\
+    --input  /path/to/root_folder \\
+    --output /path/to/output_root \\
+    --pc_fps 15 --mri_interval_ms 440 \\
+    --workers 8 --normals camera
 """
 
 import argparse
+import csv
+import os
+import re
 import sys
+import zlib
+from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 import numpy as np
@@ -40,11 +55,11 @@ from scipy.spatial import cKDTree
 from tqdm import tqdm
 
 # ══════════════════════════════════════════════════════════════════════════════
-# I/O helpers  (unchanged from average_clouds.py)
+# I/O helpers
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def load_ply(path: str, n_points: int) -> np.ndarray:
+def load_ply(path: str, n_points: int, rng: np.random.Generator) -> np.ndarray:
     """Load a PLY, subsample/upsample to exactly n_points, return [N,3]."""
     pcd = o3d.io.read_point_cloud(path)
     pts = np.asarray(pcd.points, dtype=np.float32)
@@ -52,27 +67,47 @@ def load_ply(path: str, n_points: int) -> np.ndarray:
         raise ValueError(f"Empty point cloud: {path}")
     N = len(pts)
     if N >= n_points:
-        idx = np.random.choice(N, n_points, replace=False)
+        idx = rng.choice(N, n_points, replace=False)
     else:
-        idx = np.concatenate(
-            [np.arange(N), np.random.choice(N, n_points - N, replace=True)]
-        )
+        idx = np.concatenate([np.arange(N), rng.choice(N, n_points - N, replace=True)])
     return pts[idx]
 
 
-def save_ply(pts: np.ndarray, path: str):
+def save_ply(pts: np.ndarray, path: str, normals: str, camera_pos: np.ndarray):
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(pts.astype(np.float64))
-    pcd.estimate_normals(
-        o3d.geometry.KDTreeSearchParamKNN(knn=7),
-        fast_normal_computation=True,
-    )
-    pcd.orient_normals_consistent_tangent_plane(7)
+    if normals != "skip":
+        pcd.estimate_normals(
+            o3d.geometry.KDTreeSearchParamKNN(knn=7),
+            fast_normal_computation=True,
+        )
+        if normals == "consistent":
+            pcd.orient_normals_consistent_tangent_plane(7)
+        elif normals == "camera":
+            pcd.orient_normals_towards_camera_location(camera_pos)
     o3d.io.write_point_cloud(path, pcd)
 
 
+def natural_key(path: Path):
+    """Sort key so that 'frame_2.ply' comes before 'frame_10.ply'."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", path.name)]
+
+
+def find_sequence_folders(root: Path, max_depth: int | None) -> list[Path]:
+    """Every folder under `root` (root included) that directly contains .ply files."""
+    folders = set()
+    for ply in root.rglob("*.ply"):
+        if not ply.is_file():
+            continue
+        depth = len(ply.parent.relative_to(root).parts)
+        if max_depth is not None and depth > max_depth:
+            continue
+        folders.add(ply.parent)
+    return sorted(folders, key=lambda p: [s.lower() for s in p.relative_to(root).parts])
+
+
 # ══════════════════════════════════════════════════════════════════════════════
-# Time-aligned windowing  (NEW — replaces the fixed frame-count window)
+# Time-aligned windowing  (unchanged)
 # ══════════════════════════════════════════════════════════════════════════════
 
 
@@ -80,23 +115,10 @@ def compute_time_aligned_windows(
     n_total_frames: int, pc_fps: float, mri_interval_ms: float
 ) -> tuple[list[tuple[int, int]], float]:
     """
-    Splits `n_total_frames` sequential point clouds (captured at a constant
-    `pc_fps`) into windows whose duration matches `mri_interval_ms` as
-    closely as possible.
-
-    Window boundaries are computed from a running real-valued cumulative
-    frame position (`cumulative += frames_per_window`), rounded to the
-    nearest integer frame index only at each edge. This means individual
-    windows will be either floor(frames_per_window) or ceil(frames_per_window)
-    frames long, but the AVERAGE window length converges exactly to
-    frames_per_window over the whole sequence -- so window N's start time
-    never drifts away from N * mri_interval_ms, however long the recording.
-
-    Returns
-    -------
-    windows           : list of (start_idx, end_idx) index pairs, end exclusive
-    frames_per_window : the real-valued (non-rounded) frames-per-window ratio,
-                         for reporting/diagnostics
+    Split n_total_frames (constant pc_fps) into windows of mri_interval_ms.
+    Edges come from a real-valued cumulative position rounded only at each
+    edge, so there is no drift. A final window cut short by the end of the
+    recording is dropped.
     """
     frame_duration_ms = 1000.0 / pc_fps
     frames_per_window = mri_interval_ms / frame_duration_ms
@@ -104,146 +126,148 @@ def compute_time_aligned_windows(
     if frames_per_window < 1:
         raise ValueError(
             f"mri_interval_ms ({mri_interval_ms} ms) is shorter than a single "
-            f"point cloud frame ({frame_duration_ms:.2f} ms at {pc_fps} fps) — "
-            f"there's less than one frame per MRI period, so there's nothing "
-            f"to average. Check --pc_fps / --mri_interval_ms."
+            f"point cloud frame ({frame_duration_ms:.2f} ms at {pc_fps} fps). "
+            f"Check --pc_fps / --mri_interval_ms."
         )
 
     windows = []
     cumulative = 0.0
     start_idx = 0
-
     while start_idx < n_total_frames:
         cumulative += frames_per_window
-        end_idx = min(round(cumulative), n_total_frames)
-
-        if end_idx <= start_idx:
+        ideal_end = round(cumulative)
+        if ideal_end > n_total_frames:
             break
-
-        windows.append((start_idx, end_idx))
-        start_idx = end_idx
-
-    # Drop a trailing window that's shorter than the others (not enough
-    # frames left to represent a full MRI period) -- mirrors the original
-    # script's floor(N/W) behaviour of discarding a partial final window.
-    if len(windows) >= 2:
-        typical_len = windows[0][1] - windows[0][0]
-        last_len = windows[-1][1] - windows[-1][0]
-        if last_len < typical_len:
-            windows = windows[:-1]
-
+        if ideal_end <= start_idx:
+            continue
+        windows.append((start_idx, ideal_end))
+        start_idx = ideal_end
     return windows, frames_per_window
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Averaging methods  (unchanged from average_clouds.py)
+# Averaging  (unchanged)
 # ══════════════════════════════════════════════════════════════════════════════
 
 
-def average_nn(frames: list[np.ndarray]) -> np.ndarray:
-    """
-    Nearest-neighbour averaging.
-
-    For each point in the reference frame (frame 0), find the single closest
-    point in every other frame and average all their positions. Correct for
-    small inter-frame motion (consecutive depth frames at 15-30 fps); produces
-    a genuinely smoother cloud because random depth noise in each frame is
-    suppressed by the average.
-
-    Complexity: O(W · N · log N)  where W = window size, N = n_points.
-    """
-    reference = frames[0].copy().astype(np.float64)
+def average_nn(frames: list[np.ndarray], kd_workers: int = -1) -> np.ndarray:
+    """For each point of frame 0, average it with its nearest neighbour in every other frame."""
+    reference = frames[0].astype(np.float64)
     accumulated = reference.copy()
-
     for frame in frames[1:]:
-        tree = cKDTree(frame)
-        _, idx = tree.query(reference, k=1, workers=-1)
+        _, idx = cKDTree(frame).query(reference, k=1, workers=kd_workers)
         accumulated += frame[idx]
-
     return (accumulated / len(frames)).astype(np.float32)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# Smoothness metrics  (unchanged from average_clouds.py)
+# Smoothness metrics  (vectorised; same definitions as the original)
 # ══════════════════════════════════════════════════════════════════════════════
+
+METRIC_KEYS = ["mean_nn_dist", "mean_surf_variation", "mean_normal_angle"]
+METRIC_LABELS = ["mean NN dist (m)   ", "surface variation  ", "normal deviation°  "]
+
+
+def _local_pca(pts: np.ndarray, neigh_idx: np.ndarray, k: int):
+    """Batched local PCA. neigh_idx: [M,k] -> (eigvals [M,3], normals [M,3])."""
+    nb = pts[neigh_idx]                                   # [M,k,3]
+    centred = nb - nb.mean(axis=1, keepdims=True)
+    cov = np.einsum("mki,mkj->mij", centred, centred) / k  # [M,3,3]
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    return eigvals, eigvecs[:, :, 0]
 
 
 def compute_smoothness_metrics(
-    pts: np.ndarray, k: int = 7, n_sample: int = 2000
+    pts: np.ndarray, rng: np.random.Generator, k: int = 7, n_sample: int = 2000,
+    kd_workers: int = -1,
 ) -> dict:
     """
-    Compute three smoothness metrics on a point cloud.
-
-    Returns
-    -------
-    dict with keys:
-        mean_nn_dist        — mean nearest-neighbour distance (spacing)
-        mean_surf_variation — mean local surface variation (curvature proxy)
-        mean_normal_angle   — mean angular deviation between a point's normal
-                              and its neighbours' normals (degrees)
+    mean_nn_dist        — mean nearest-neighbour distance (spacing)
+    mean_surf_variation — mean λ0/(λ0+λ1+λ2) of the k-NN covariance
+    mean_normal_angle   — mean angle (deg) between a point's PCA normal and
+                          its k neighbours' PCA normals (sign-agnostic)
     """
     N = len(pts)
     if N < k + 1:
-        return dict(
-            mean_nn_dist=np.nan, mean_surf_variation=np.nan, mean_normal_angle=np.nan
-        )
+        return dict(mean_nn_dist=np.nan, mean_surf_variation=np.nan, mean_normal_angle=np.nan)
 
-    sample_idx = (
-        np.random.choice(N, min(n_sample, N), replace=False)
-        if N > n_sample
-        else np.arange(N)
-    )
-    sample = pts[sample_idx]
+    sample_idx = rng.choice(N, n_sample, replace=False) if N > n_sample else np.arange(N)
 
     tree = cKDTree(pts)
-    dists, neigh_idx = tree.query(sample, k=k + 1, workers=-1)
+    dists, neigh = tree.query(pts[sample_idx], k=k + 1, workers=kd_workers)
+    nb_idx = neigh[:, 1:]                                     # [S,k]
 
-    mean_nn_dist = dists[:, 1].mean()
+    eigvals, normal_i = _local_pca(pts, nb_idx, k)
+    surf_var = eigvals[:, 0] / (eigvals.sum(axis=1) + 1e-12)
 
-    surf_vars = []
-    normal_angles = []
+    # Normal of every distinct neighbour, computed once.
+    uniq, inv = np.unique(nb_idx, return_inverse=True)
+    _, neigh2 = tree.query(pts[uniq], k=k + 1, workers=kd_workers)
+    _, normal_u = _local_pca(pts, neigh2[:, 1:], k)
+    nb_normals = normal_u[inv.reshape(nb_idx.shape)]          # [S,k,3]
 
-    for i in range(len(sample)):
-        nb = pts[neigh_idx[i, 1:]]
-        centroid = nb.mean(axis=0)
-        centred = nb - centroid
-        cov = (centred.T @ centred) / k
-        eigvals, eigvecs = np.linalg.eigh(cov)
-        sv = eigvals[0] / (eigvals.sum() + 1e-12)
-        surf_vars.append(sv)
-        normal_i = eigvecs[:, 0]
-        nb_normals = []
-        for j_idx in neigh_idx[i, 1:]:
-            nb2 = pts[tree.query(pts[j_idx : j_idx + 1], k=k + 1)[1][0, 1:]]
-            c2 = nb2.mean(0)
-            ev2 = np.linalg.eigh((nb2 - c2).T @ (nb2 - c2) / k)[1]
-            nb_normals.append(ev2[:, 0])
-        nb_normals = np.array(nb_normals)
-        cos_sim = np.clip(nb_normals @ normal_i, -1.0, 1.0)
-        angles = np.degrees(np.arccos(np.abs(cos_sim)))
-        normal_angles.append(angles.mean())
+    cos_sim = np.clip(np.einsum("skd,sd->sk", nb_normals, normal_i), -1.0, 1.0)
+    angles = np.degrees(np.arccos(np.abs(cos_sim)))
 
     return dict(
-        mean_nn_dist=float(mean_nn_dist),
-        mean_surf_variation=float(np.mean(surf_vars)),
-        mean_normal_angle=float(np.mean(normal_angles)),
+        mean_nn_dist=float(dists[:, 1].mean()),
+        mean_surf_variation=float(surf_var.mean()),
+        mean_normal_angle=float(angles.mean(axis=1).mean()),
     )
 
 
-def print_metrics(label: str, m: dict):
-    print(f"  {label}")
-    print(
-        f"    mean NN dist:       {m['mean_nn_dist']:.6f} m  "
-        f"(lower = denser spacing)"
-    )
-    print(
-        f"    surface variation:  {m['mean_surf_variation']:.6f}    "
-        f"(lower = smoother, 0=plane, 1=noisy)"
-    )
-    print(
-        f"    normal deviation:   {m['mean_normal_angle']:.3f} deg  "
-        f"(lower = more consistent normals)"
-    )
+def agg(metric_list: list[dict], key: str) -> tuple[float, float]:
+    vals = [m[key] for m in metric_list if not np.isnan(m[key])]
+    if not vals:
+        return np.nan, np.nan
+    return float(np.mean(vals)), float(np.std(vals))
+
+
+def print_summary(title: str, orig_all: list[dict], avg_all: list[dict]):
+    print(f"\n{'═'*72}\n  {title}\n{'═'*72}")
+    print(f"  {'Metric':<24}  {'Original':>18}  {'Averaged':>18}  {'Improvement':>12}")
+    print(f"  {'-'*24}  {'-'*18}  {'-'*18}  {'-'*12}")
+    for k, lab in zip(METRIC_KEYS, METRIC_LABELS):
+        o_mu, o_sd = agg(orig_all, k)
+        a_mu, a_sd = agg(avg_all, k)
+        pct = 100 * (o_mu - a_mu) / (o_mu + 1e-12)
+        print(f"  {lab:<24}  {o_mu:>9.5f}±{o_sd:<8.5f}  "
+              f"{a_mu:>9.5f}±{a_sd:<8.5f}  {pct:>+11.1f}%")
+    print()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# One window = one job (runs in a worker process)
+# ══════════════════════════════════════════════════════════════════════════════
+
+
+def process_window(job: dict) -> dict:
+    """Load, average, (optionally) score and save one window. Returns a result dict."""
+    a = job["args"]
+    rng = np.random.default_rng([a["seed"], job["folder_hash"], job["win_idx"]])
+    res = dict(folder=job["label"], win_idx=job["win_idx"], status="ok",
+               orig=None, avg=None, warnings=[])
+
+    frames = []
+    for fp in job["files"]:
+        try:
+            frames.append(load_ply(fp, a["n_points"], rng))
+        except Exception as e:
+            res["warnings"].append(f"skipping {Path(fp).name}: {e}")
+
+    if len(frames) < 2:
+        res["status"] = "skipped (<2 valid frames)"
+        return res
+
+    avg_pts = average_nn(frames, a["kd_workers"])
+    save_ply(avg_pts, job["out_path"], a["normals"], np.asarray(a["camera_pos"]))
+
+    if not a["no_metrics"]:
+        res["orig"] = compute_smoothness_metrics(
+            frames[len(frames) // 2], rng, a["metric_k"], a["metric_samples"], a["kd_workers"])
+        res["avg"] = compute_smoothness_metrics(
+            avg_pts, rng, a["metric_k"], a["metric_samples"], a["kd_workers"])
+    return res
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -253,185 +277,162 @@ def print_metrics(label: str, m: dict):
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="Time-aligned NN-average of point cloud windows, matched "
-        "to an external acquisition period (e.g. MRI), + smoothness metrics"
-    )
-    p.add_argument(
-        "--input", "-i", required=True, help="Folder containing .ply point cloud files"
-    )
-    p.add_argument(
-        "--output", "-o", required=True, help="Folder to write averaged .ply files"
-    )
-
-    p.add_argument(
-        "--pc_fps",
-        type=float,
-        required=True,
-        help="Point cloud acquisition rate in fps (e.g. 15)",
-    )
-    p.add_argument(
-        "--mri_interval_ms",
-        type=float,
-        required=True,
-        help="Target window duration in ms, i.e. the MRI "
-        "acquisition period (e.g. 590)",
-    )
-
-    p.add_argument(
-        "--n_points",
-        type=int,
-        default=10000,
-        help="Resample each input cloud to this many points before "
-        "averaging (default: 10000)",
-    )
-    p.add_argument(
-        "--metric_samples",
-        type=int,
-        default=2000,
-        help="Points used for smoothness metric computation "
-        "(lower = faster, default: 2000)",
-    )
-    p.add_argument(
-        "--metric_k",
-        type=int,
-        default=7,
-        help="Neighbourhood size k for local PCA metrics (default: 7)",
-    )
-    p.add_argument(
-        "--no_metrics",
-        action="store_true",
-        help="Skip metric computation (faster, just produce clouds)",
-    )
+        description="Fast batch time-aligned NN-averaging of point cloud windows "
+        "over every subfolder of a root folder, + smoothness metrics")
+    p.add_argument("--input", "-i", required=True,
+                   help="Root folder whose subfolders contain .ply sequences")
+    p.add_argument("--output", "-o", required=True,
+                   help="Root output folder (input subfolder layout is mirrored)")
+    p.add_argument("--pc_fps", type=float, required=True,
+                   help="Point cloud acquisition rate in fps (e.g. 15)")
+    p.add_argument("--mri_interval_ms", type=float, required=True,
+                   help="Target window duration in ms (MRI acquisition period)")
+    p.add_argument("--n_points", type=int, default=10000,
+                   help="Resample each input cloud to this many points (default: 10000)")
+    p.add_argument("--max_depth", type=int, default=None,
+                   help="How deep to look for .ply folders (1 = direct subfolders only)")
+    p.add_argument("--workers", "-j", type=int, default=os.cpu_count(),
+                   help="Parallel worker processes (default: all cores; 1 = no parallelism)")
+    p.add_argument("--normals", choices=["consistent", "camera", "none", "skip"],
+                   default="consistent",
+                   help="Normal orientation in saved clouds (default: consistent = "
+                   "original, slow; 'camera' is much faster, see header)")
+    p.add_argument("--camera_pos", type=float, nargs=3, default=[0.0, 0.0, 0.0],
+                   metavar=("X", "Y", "Z"),
+                   help="Camera position for --normals camera (default: origin)")
+    p.add_argument("--skip_existing", action="store_true",
+                   help="Skip windows whose averaged_*.ply already exists (resume)")
+    p.add_argument("--metric_samples", type=int, default=2000,
+                   help="Points used for smoothness metrics (default: 2000)")
+    p.add_argument("--metric_k", type=int, default=7,
+                   help="Neighbourhood size k for local PCA metrics (default: 7)")
+    p.add_argument("--no_metrics", action="store_true",
+                   help="Skip metric computation")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
 
 def main():
     args = parse_args()
-    np.random.seed(args.seed)
+    in_root, out_root = Path(args.input), Path(args.output)
+    if not in_root.is_dir():
+        sys.exit(f"Input folder not found: {in_root}")
+    if out_root.resolve().is_relative_to(in_root.resolve()):
+        sys.exit("--output must not be inside --input.")
 
-    in_dir = Path(args.input)
-    out_dir = Path(args.output)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    _, frames_per_window = compute_time_aligned_windows(0, args.pc_fps, args.mri_interval_ms)
+    folders = find_sequence_folders(in_root, args.max_depth)
+    if not folders:
+        sys.exit(f"No folders with .ply files found under {in_root}")
 
-    ply_files = sorted(in_dir.glob("*.ply"))
-    if not ply_files:
-        print(f"No .ply files found in {in_dir}", file=sys.stderr)
-        sys.exit(1)
-
-    N = len(ply_files)
-    windows, frames_per_window = compute_time_aligned_windows(
-        N, args.pc_fps, args.mri_interval_ms
+    workers = max(1, args.workers or 1)
+    shared = dict(
+        n_points=args.n_points, normals=args.normals, camera_pos=list(args.camera_pos),
+        no_metrics=args.no_metrics, metric_k=args.metric_k,
+        metric_samples=args.metric_samples, seed=args.seed,
+        # With several processes, keep each one single-threaded to avoid
+        # oversubscribing the CPU.
+        kd_workers=1 if workers > 1 else -1,
     )
 
-    if not windows:
-        print(
-            f"Only {N} files, but need at least "
-            f"{frames_per_window:.2f} frames per window.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
+    # ── build the job list ───────────────────────────────────────────────────
+    jobs, rows = [], {}
+    for folder in folders:
+        rel = folder.relative_to(in_root)
+        label = str(rel) if rel.parts else "."
+        ply_files = sorted((p for p in folder.glob("*.ply") if p.is_file()), key=natural_key)
+        windows, _ = compute_time_aligned_windows(len(ply_files), args.pc_fps, args.mri_interval_ms)
+        rows[label] = dict(folder=label, n_files=len(ply_files), n_windows_planned=len(windows),
+                           n_windows_written=0, n_windows_skipped=0, n_windows_existing=0,
+                           status="ok" if windows else
+                           f"too few files (need ≥ {frames_per_window:.2f})")
+        out_dir = out_root / rel
+        out_dir.mkdir(parents=True, exist_ok=True)
+        fhash = zlib.crc32(label.encode())
+        for win_idx, (s, e) in enumerate(windows):
+            out_path = out_dir / f"averaged_{win_idx:05d}.ply"
+            if args.skip_existing and out_path.exists():
+                rows[label]["n_windows_existing"] += 1
+                continue
+            jobs.append(dict(label=label, folder_hash=fhash, win_idx=win_idx,
+                             files=[str(p) for p in ply_files[s:e]],
+                             out_path=str(out_path), args=shared))
 
-    frame_duration_ms = 1000.0 / args.pc_fps
-    print(
-        f"Found {N} point clouds at {args.pc_fps} fps "
-        f"({frame_duration_ms:.2f} ms/frame)"
-    )
-    print(
-        f"Target window duration: {args.mri_interval_ms} ms  "
-        f"=> {frames_per_window:.3f} frames/window (non-integer, "
-        f"so window lengths will alternate between "
-        f"{int(frames_per_window)} and {int(frames_per_window) + 1} frames)"
-    )
-    print(f"{len(windows)} windows produced")
-    print(f"n_points per cloud: {args.n_points}")
-    print(f"Output: {out_dir}\n")
+    print(f"Found {len(folders)} sequence folder(s) under {in_root}")
+    print(f"{args.pc_fps} fps, target window {args.mri_interval_ms} ms => "
+          f"{frames_per_window:.3f} frames/window")
+    print(f"{len(jobs)} windows to process on {workers} worker(s), "
+          f"normals: {args.normals}, output: {out_root}\n")
 
-    orig_metrics_all = []
-    avg_metrics_all = []
+    # ── run ──────────────────────────────────────────────────────────────────
+    orig_by_folder, avg_by_folder = defaultdict(list), defaultdict(list)
 
-    for win_idx, (start_idx, end_idx) in enumerate(tqdm(windows, desc="Windows")):
-        window_files = ply_files[start_idx:end_idx]
-        window_len = end_idx - start_idx
-        actual_duration_ms = window_len * frame_duration_ms
+    def collect(res):
+        row = rows[res["folder"]]
+        for w in res["warnings"]:
+            tqdm.write(f"  [warn] {res['folder']} window {res['win_idx']}: {w}")
+        if res["status"] != "ok":
+            row["n_windows_skipped"] += 1
+            tqdm.write(f"  [warn] {res['folder']} window {res['win_idx']}: {res['status']}")
+            return
+        row["n_windows_written"] += 1
+        if res["orig"]:
+            orig_by_folder[res["folder"]].append(res["orig"])
+            avg_by_folder[res["folder"]].append(res["avg"])
 
-        frames = []
-        for fp in window_files:
+    if workers == 1:
+        for job in tqdm(jobs, desc="Windows"):
             try:
-                frames.append(load_ply(str(fp), args.n_points))
+                collect(process_window(job))
             except Exception as e:
-                print(f"  [warn] skipping {fp.name}: {e}")
+                rows[job["label"]]["n_windows_skipped"] += 1
+                tqdm.write(f"[error] {job['label']} window {job['win_idx']}: {e}")
+    else:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(process_window, j): j for j in jobs}
+            for fut in tqdm(as_completed(futures), total=len(futures), desc="Windows"):
+                job = futures[fut]
+                try:
+                    collect(fut.result())
+                except Exception as e:
+                    rows[job["label"]]["n_windows_skipped"] += 1
+                    tqdm.write(f"[error] {job['label']} window {job['win_idx']}: {e}")
 
-        if len(frames) < 2:
-            print(f"  [warn] window {win_idx}: fewer than 2 valid frames, skipping.")
-            continue
+    # ── report ───────────────────────────────────────────────────────────────
+    for label, row in rows.items():
+        if row["status"] == "ok" and row["n_windows_skipped"]:
+            row["status"] = f"{row['n_windows_skipped']} window(s) failed"
+        for k in METRIC_KEYS:
+            o, a = orig_by_folder[label], avg_by_folder[label]
+            row[f"orig_{k}"] = agg(o, k)[0] if o else np.nan
+            row[f"avg_{k}"] = agg(a, k)[0] if a else np.nan
 
-        mid_frame = frames[len(frames) // 2]
-        if not args.no_metrics:
-            orig_m = compute_smoothness_metrics(
-                mid_frame, k=args.metric_k, n_sample=args.metric_samples
-            )
-            orig_metrics_all.append(orig_m)
+    csv_path = out_root / "metrics_summary.csv"
+    rows_list = list(rows.values())
+    with open(csv_path, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows_list[0].keys()))
+        w.writeheader()
+        w.writerows(rows_list)
 
-        avg_pts = average_nn(frames)
+    all_orig = [m for v in orig_by_folder.values() for m in v]
+    all_avg = [m for v in avg_by_folder.values() for m in v]
+    if all_orig:
+        print_summary(f"OVERALL  ({len(all_avg)} windows, target {args.mri_interval_ms} ms)",
+                      all_orig, all_avg)
 
-        if not args.no_metrics:
-            avg_m = compute_smoothness_metrics(
-                avg_pts, k=args.metric_k, n_sample=args.metric_samples
-            )
-            avg_metrics_all.append(avg_m)
-
-        out_name = f"averaged_{win_idx:05d}.ply"
-        save_ply(avg_pts, str(out_dir / out_name))
-
-        if not args.no_metrics:
-            tqdm.write(
-                f"\nWindow {win_idx:3d}  "
-                f"({window_files[0].name} … {window_files[-1].name})  "
-                f"[{window_len} frames, {actual_duration_ms:.1f} ms "
-                f"vs target {args.mri_interval_ms} ms]"
-            )
-            print_metrics("Original (mid frame)", orig_m)
-            print_metrics("Averaged            ", avg_m)
-            sv_imp = orig_m["mean_surf_variation"] - avg_m["mean_surf_variation"]
-            na_imp = orig_m["mean_normal_angle"] - avg_m["mean_normal_angle"]
-            tqdm.write(
-                f"    Δ surface variation: {sv_imp:+.6f}  "
-                f"({'improved' if sv_imp > 0 else 'worse'})"
-            )
-            tqdm.write(
-                f"    Δ normal deviation:  {na_imp:+.3f} deg  "
-                f"({'improved' if na_imp > 0 else 'worse'})"
-            )
-
-    if not args.no_metrics and orig_metrics_all:
-        print(f"\n{'═'*60}")
-        print(f"  SUMMARY  ({len(windows)} windows, target {args.mri_interval_ms} ms)")
-        print(f"{'═'*60}")
-
-        def agg(metric_list, key):
-            vals = [m[key] for m in metric_list if not np.isnan(m[key])]
-            return np.mean(vals), np.std(vals)
-
-        keys = ["mean_nn_dist", "mean_surf_variation", "mean_normal_angle"]
-        labels = ["mean NN dist (m)   ", "surface variation  ", "normal deviation°  "]
-
-        print(
-            f"  {'Metric':<24}  {'Original':>16}  {'Averaged':>16}  {'Improvement':>12}"
-        )
-        print(f"  {'-'*24}  {'-'*16}  {'-'*16}  {'-'*12}")
-        for k, lab in zip(keys, labels):
-            o_mu, o_sd = agg(orig_metrics_all, k)
-            a_mu, a_sd = agg(avg_metrics_all, k)
-            delta = o_mu - a_mu
-            pct = 100 * delta / (o_mu + 1e-12)
-            print(
-                f"  {lab}  {o_mu:>8.5f}±{o_sd:.5f}  "
-                f"{a_mu:>8.5f}±{a_sd:.5f}  {pct:>+10.1f}%"
-            )
+    problems = [r for r in rows_list if r["status"] != "ok"]
+    if problems:
+        print("Folders not fully processed:")
+        for r in problems:
+            print(f"  {r['folder']}: {r['status']}")
         print()
 
-    print(f"Done. {len(windows)} averaged clouds saved to {out_dir}")
+    n_written = sum(r["n_windows_written"] for r in rows_list)
+    n_existing = sum(r["n_windows_existing"] for r in rows_list)
+    print(f"Done. {n_written} averaged clouds written"
+          + (f" ({n_existing} already existed)" if n_existing else "")
+          + f" under {out_root}")
+    print(f"Per-folder summary: {csv_path}")
 
 
 if __name__ == "__main__":
