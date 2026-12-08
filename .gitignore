@@ -8,6 +8,7 @@ CMakeCache.txt
 # logs
 log.txt
 
+# executables
 my_extracter
 my_recorder
 trigger_ttl
@@ -21,7 +22,12 @@ extract_roi
 *.xml
 *.ini
 *.csv
+*.png
+*.npz
 
 # settings
 *.json
 frame_extraction/Makefile
+
+# others
+*.pyc

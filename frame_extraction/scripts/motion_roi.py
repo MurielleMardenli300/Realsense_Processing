@@ -11,6 +11,9 @@ already-cropped .ply files are enough.
 
     python motion_roi.py --root /data/clouds --fps 30              # every <patient>/<sequence>
     python motion_roi.py /data/clouds/Patient1/2_Sagittal --fps 30  # one sequence
+    python motion_roi.py --participant /data/11_22/raphael --fps 15  # every *_sag_nav_* subfolder
+    python motion_roi.py --participant .../data/11_14/raphael --fps 15 --results_root .../motion_results
+        -> .../motion_results/11_14/raphael/<sequence>_motion/
     python motion_roi.py ... --core 0.4     # tighten to where motion >= 40% of the maximum
 
 Trigger: if a <sequence>.trigger.json is found (next to the folder, inside it,
@@ -47,6 +50,7 @@ Needs: numpy scipy matplotlib plyfile, and pcio.py in the same folder.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import glob
 import json
 import re
@@ -60,9 +64,9 @@ from scipy import ndimage
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
-    from pcio import find_sequences, guess_scale, list_ply, read_ply, read_xyz, write_ply  # noqa: E402
+    from pcio import find_sequences, guess_scale, list_ply, natural_key, read_ply, read_xyz, write_ply  # noqa: E402
 except ImportError:                     # same helpers saved under another name
-    from pc_helpers import find_sequences, guess_scale, list_ply, read_ply, read_xyz, write_ply  # noqa: E402
+    from pc_helpers import find_sequences, guess_scale, list_ply, natural_key, read_ply, read_xyz, write_ply  # noqa: E402
 
 AXES = "xyz"
 
@@ -229,7 +233,25 @@ def find_trigger_json(folder, explicit=None):
         if os.path.isfile(cand):
             return cand
     inside = sorted(glob.glob(os.path.join(folder, "*.trigger.json")))
-    return inside[0] if len(inside) == 1 else None
+    if len(inside) == 1:
+        return inside[0]
+    # any .json next to the folder whose name starts with the folder name
+    # (e.g. 2_sag_nav_1.json, 2_sag_nav_1_trigger.json) or whose "file" field
+    # points at the recording of that name (data/.../2_sag_nav_1.db3)
+    for cand in sorted(glob.glob(os.path.join(parent, "*.json"))):
+        base = os.path.basename(cand)
+        if base.split(".")[0] == name or base.startswith(name + "_") or base.startswith(name + "."):
+            return cand
+    for cand in sorted(glob.glob(os.path.join(parent, "*.json"))):
+        try:
+            with open(cand) as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        f = rec.get("file") if isinstance(rec, dict) else None
+        if f and os.path.splitext(os.path.basename(f))[0] == name and "trigger" in rec:
+            return cand
+    return None
 
 
 def frame_index(path, mode, offset):
@@ -288,6 +310,20 @@ def choose_axis(clouds, fps, band, cell):
         scores[AXES[ax]] = float(np.median(A[R > 0.5])) if (R > 0.5).any() else 0.0
     best = max(scores, key=scores.get)
     return AXES.index(best), scores
+
+
+def output_dir(folder, args):
+    """<sequence><suffix> next to the data, or with --results_root:
+    <results_root>/<date>/<participant>/<sequence><suffix>, where date and
+    participant are the two folder names above the sequence folder
+    (data/11_14/raphael/2_sag_nav_reg -> results_root/11_14/raphael/2_sag_nav_reg_motion)."""
+    folder = os.path.normpath(os.path.abspath(folder))
+    seq = os.path.basename(folder)
+    if not args.results_root:
+        return folder + args.suffix
+    participant = os.path.basename(os.path.dirname(folder))
+    date = os.path.basename(os.path.dirname(os.path.dirname(folder)))
+    return os.path.join(args.results_root, date, participant, seq + args.suffix)
 
 
 def motion_roi(folder, args):
@@ -376,7 +412,7 @@ def motion_roi(folder, args):
     sig = X[:, in_mask].mean(1) if in_mask.any() else np.zeros(T)
 
     # ---- crop the clouds ------------------------------------------------------
-    out_dir = folder.rstrip("/\\") + args.suffix
+    out_dir = output_dir(folder, args)
     os.makedirs(out_dir, exist_ok=True)
     kept = []
     print(f"   writing cropped clouds to {out_dir} ...")
@@ -462,6 +498,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="Sequence folders of .ply files")
     ap.add_argument("--root", help="Or: process every <root>/<patient>/<sequence>")
+    ap.add_argument("--participant", nargs="+", default=None,
+                    help="Or: participant folder(s); every sub-folder matching --seq_pattern is "
+                         "processed, with its trigger .json taken from the participant folder")
+    ap.add_argument("--seq_pattern", default="*_sag_nav_*",
+                    help="Sub-folders processed with --participant (default *_sag_nav_*)")
     ap.add_argument("--fps", type=float, required=True, help="Frame rate of the clouds")
     ap.add_argument("--axis", default="auto", choices=["auto", "x", "y", "z"],
                     help="Breathing direction (default: auto-detect)")
@@ -481,6 +522,9 @@ def main():
     ap.add_argument("--max_points", type=int, default=12000,
                     help="Points kept per cloud for the analysis (cropping uses all points)")
     ap.add_argument("--suffix", default="_motion", help="Output folder suffix (default _motion)")
+    ap.add_argument("--results_root", default="/home/rayan/Desktop/MOTION_PROJECT/camera/Realsense_Processing/frame_extraction/motion_results",
+                    help="Save to <results_root>/<date>/<participant>/<sequence><suffix> instead of "
+                         "next to the data (date and participant = the folders above the sequence)")
     ap.add_argument("--trigger", default=None, help="Trigger .json (default: <sequence>.trigger.json "
                     "next to or inside the sequence folder)")
     ap.add_argument("--no_trigger", action="store_true", help="Ignore the trigger file, use every cloud")
@@ -497,8 +541,18 @@ def main():
     if args.root:
         folders += [f for _, _, f in find_sequences(args.root)
                     if not f.rstrip("/\\").endswith(args.suffix)]
+    for part in args.participant or []:
+        subs = sorted((os.path.join(part, d) for d in os.listdir(part)
+                       if os.path.isdir(os.path.join(part, d)) and fnmatch.fnmatch(d, args.seq_pattern)
+                       and not d.endswith(args.suffix) and list_ply(os.path.join(part, d))),
+                      key=lambda f: natural_key(os.path.basename(f)))
+        print(f"{part}: {len(subs)} sequence folders matching {args.seq_pattern}"
+              + (": " + ", ".join(os.path.basename(f) for f in subs) if subs else ""))
+        folders += subs
     if not folders:
-        raise SystemExit("Give sequence folders or --root")
+        raise SystemExit("Give sequence folders, --participant or --root")
+    if args.trigger and len(folders) > 1:
+        raise SystemExit("--trigger names one file: use it with a single sequence folder only")
 
     for folder in folders:
         print(f"[{folder}]")

@@ -241,10 +241,15 @@ int process_file(
         }
     }
 
-    // ── Grab one aligned frame to select the ROI on ───────────────────────────
+    // ── Grab aligned frame 100 to select the ROI on ───────────────────────────
+    // Frames 1..99 are kept in memory (keep()) so they are still extracted, in
+    // order, once the ROI is chosen. If the file has fewer than 100 frames, the
+    // last one is used.
+    const int roi_frame_number = 100;
+    std::vector<rs2::frameset> buffered;
     rs2::frameset first_aligned;
     bool got_first = false;
-    for (int i = 0; i < 200 && running && !file_done && !got_first; i++)
+    while (running && !file_done && !got_first)
     {
         rs2::frameset frames;
         if (!pipe.poll_for_frames(&frames)) {
@@ -255,9 +260,20 @@ int process_file(
         auto aligned = align_to_color.process(frames);
         if (aligned.get_color_frame() && aligned.get_depth_frame())
         {
-            first_aligned = aligned;
-            got_first = true;
+            aligned.keep();
+            buffered.push_back(aligned);
+            if ((int)buffered.size() == roi_frame_number)
+            {
+                first_aligned = aligned;
+                got_first = true;
+            }
         }
+    }
+    if (!got_first && !buffered.empty())
+    {
+        first_aligned = buffered.back();
+        got_first = true;
+        std::cout << "  Only " << buffered.size() << " frames available, selecting the ROI on the last one.\n";
     }
 
     if (!got_first)
@@ -299,8 +315,10 @@ int process_file(
         save_points_roi(points, color, cloud_index, roi, results_path);
     };
 
-    // process the frame we used for ROI selection too, don't waste it
-    process_one(first_aligned);
+    // process the frames read while looking for frame 100 (including it), don't waste them
+    for (const auto& f : buffered)
+        process_one(f);
+    buffered.clear();
 
     // ── Extraction ──────────────────────────────────────────────────────────
     while (running && !file_done)
